@@ -81,20 +81,12 @@ jobs:
 
     steps:
 
-      # ------------------------------------------------------------
-      # Ninja
-      # ------------------------------------------------------------
-
       - name: Install Ninja
         shell: pwsh
         run: |
-         choco install ninja --yes
-         ninja --version
+          choco install ninja --yes
+          ninja --version
 
-
-      # ------------------------------------------------------------
-      # Visual Studio
-      # ------------------------------------------------------------
 
       - name: Setup MSVC
         uses: TheMrMilchmann/setup-msvc-dev@v4
@@ -102,50 +94,39 @@ jobs:
           arch: x64
 
 
-      # ------------------------------------------------------------
-      # Download Aseprite source
-      # ------------------------------------------------------------
-
       - name: Download Aseprite source
-       shell: pwsh
-       run: |
-         $url = "${{ needs.check-version.outputs.download_url }}"
+        shell: pwsh
+        run: |
+          $url = "${{ needs.check-version.outputs.download_url }}"
 
-        Write-Host "Downloading:"
-        Write-Host $url
+          Write-Host "Downloading:"
+          Write-Host $url
 
-        Invoke-WebRequest `
-          -Uri $url `
-          -OutFile "Aseprite-source.zip"
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile "Aseprite-source.zip"
 
-        Write-Host "ZIP contents:"
-        tar -tf "Aseprite-source.zip"
+          Write-Host "ZIP contents:"
+          tar -tf "Aseprite-source.zip"
 
-        New-Item `
-          -ItemType Directory `
-      -Force `
-      -Path "aseprite" | Out-Null
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path "aseprite" | Out-Null
 
-    tar `
-      -xf "Aseprite-source.zip" `
-      -C "aseprite" `
-      --strip-components=1
+          tar `
+            -xf "Aseprite-source.zip" `
+            -C "aseprite" `
+            --strip-components=1
 
-    Write-Host "Aseprite source:"
-    Get-ChildItem "aseprite"
-
-    if (-not (Test-Path "aseprite/CMakeLists.txt")) {
-      Write-Error "Aseprite source was not extracted correctly."
-      exit 1
-    }
-
-          Write-Host "Aseprite source directory:"
+          Write-Host "Aseprite source:"
           Get-ChildItem "aseprite"
 
+          if (-not (Test-Path "aseprite/CMakeLists.txt")) {
+            Write-Error "Aseprite source was not extracted correctly."
+            exit 1
+          }
 
-      # ------------------------------------------------------------
-      # Get the Skia URL required by this Aseprite version
-      # ------------------------------------------------------------
 
       - name: Get Skia URL
         id: skia
@@ -154,17 +135,13 @@ jobs:
         run: |
           set -e
 
-          skia_url=$(source laf/misc/skia-url.sh Release | xargs)
+          skia_url=$(bash laf/misc/skia-url.sh Release | xargs)
 
           echo "Skia URL:"
           echo "$skia_url"
 
           echo "url=$skia_url" >> "$GITHUB_OUTPUT"
 
-
-      # ------------------------------------------------------------
-      # Download Skia
-      # ------------------------------------------------------------
 
       - name: Download Skia
         shell: pwsh
@@ -193,39 +170,23 @@ jobs:
           Get-ChildItem "skia"
 
 
-      # ------------------------------------------------------------
-      # Configure CMake
-      # ------------------------------------------------------------
-
       - name: Configure CMake
         working-directory: aseprite
-        shell: bash
+        shell: cmd
         run: |
-          set -e
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
+            -DLAF_BACKEND=skia ^
+            -DSKIA_DIR=%GITHUB_WORKSPACE%\aseprite\skia ^
+            -DSKIA_LIBRARY_DIR=%GITHUB_WORKSPACE%\aseprite\skia\out\Release-x64
 
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
-            -DLAF_BACKEND=skia \
-            -DSKIA_DIR="$GITHUB_WORKSPACE/aseprite/skia" \
-            -DSKIA_LIBRARY_DIR="$GITHUB_WORKSPACE/aseprite/skia/out/Release-x64"
-
-
-      # ------------------------------------------------------------
-      # Build
-      # ------------------------------------------------------------
 
       - name: Build Aseprite
         working-directory: aseprite
-        shell: bash
+        shell: cmd
         run: |
-          set -e
-
           cmake --build build --target aseprite --parallel
 
-
-      # ------------------------------------------------------------
-      # Create portable package
-      # ------------------------------------------------------------
 
       - name: Create portable package
         working-directory: aseprite/build/bin
@@ -245,10 +206,6 @@ jobs:
           Write-Host "Created:"
           Write-Host "../../../$zip"
 
-
-      # ------------------------------------------------------------
-      # Create GitHub release
-      # ------------------------------------------------------------
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
