@@ -9,141 +9,182 @@ permissions:
   contents: write
 
 jobs:
-  check-version:
-    name: Check latest Aseprite release
-    runs-on: ubuntu-latest
-
-    outputs:
-      latest_tag: ${{ steps.version.outputs.latest_tag }}
-      should_build: ${{ steps.version.outputs.should_build }}
+  build:
+    name: Build latest Aseprite
+    runs-on: windows-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Check latest Aseprite release
+
+      # --------------------------------------------------
+      # Checkout this repository
+      # --------------------------------------------------
+
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+
+      # --------------------------------------------------
+      # Find latest Aseprite release
+      # No GitHub API authentication required
+      # --------------------------------------------------
+
+      - name: Get latest Aseprite release
         id: version
+        shell: bash
+        run: |
+          set -e
+
+          echo "Checking latest Aseprite release..."
+
+          git ls-remote \
+            --tags \
+            --refs \
+            https://github.com/aseprite/aseprite.git \
+            > aseprite-tags.txt
+
+          latest_tag=$(
+            sed 's#.*refs/tags/##' aseprite-tags.txt |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$' |
+            sort -V |
+            tail -n 1
+          )
+
+          if [ -z "$latest_tag" ]; then
+            echo "ERROR: Could not determine latest Aseprite release."
+            exit 1
+          fi
+
+          echo "Latest Aseprite release: $latest_tag"
+
+          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
+
+
+      # --------------------------------------------------
+      # Check if this release already exists in our repo
+      # --------------------------------------------------
+
+      - name: Check existing release
+        id: existing
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
 
-          echo "Checking latest Aseprite release..."
+          tag="${{ steps.version.outputs.latest_tag }}"
 
-          data=$(curl -fsSL \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/aseprite/aseprite/releases/latest)
+          echo "Checking for existing release: $tag"
 
-          latest_tag=$(echo "$data" | jq -r '.tag_name')
+          status=$(
+            curl -s \
+              -o /dev/null \
+              -w "%{http_code}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}"
+          )
 
-          if [ -z "$latest_tag" ] || [ "$latest_tag" = "null" ]; then
-            echo "Could not determine latest Aseprite release."
-            exit 1
-          fi
-
-          echo "Latest Aseprite release: $latest_tag"
-
-          existing_release=$(curl -s \
-            -o /dev/null \
-            -w "%{http_code}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${latest_tag}")
-
-          if [ "$existing_release" = "200" ]; then
-            echo "Release $latest_tag already exists in this repository."
+          if [ "$status" = "200" ]; then
+            echo "Release $tag already exists."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Release $latest_tag does not exist yet."
+            echo "Release $tag does not exist."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
-          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
 
-
-  build-aseprite:
-    name: Build Aseprite
-    needs: check-version
-
-    if: needs.check-version.outputs.should_build == 'true'
-
-    runs-on: windows-latest
-
-    timeout-minutes: 90
-
-    steps:
-
-      # ------------------------------------------------------------
+      # --------------------------------------------------
       # Install Ninja
-      # ------------------------------------------------------------
+      # --------------------------------------------------
 
       - name: Install Ninja
+        if: steps.existing.outputs.should_build == 'true'
         shell: pwsh
         run: |
           choco install ninja --yes
           ninja --version
 
 
-      # ------------------------------------------------------------
+      # --------------------------------------------------
       # Install unzip
-      # Aseprite build.sh uses unzip when downloading Skia.
-      # ------------------------------------------------------------
+      # Official Aseprite build script requires it for Skia
+      # --------------------------------------------------
 
       - name: Install unzip
+        if: steps.existing.outputs.should_build == 'true'
         shell: pwsh
         run: |
           choco install unzip --yes
           unzip -v
 
 
-      # ------------------------------------------------------------
+      # --------------------------------------------------
       # Setup Visual Studio / MSVC
-      # ------------------------------------------------------------
+      # --------------------------------------------------
 
       - name: Setup MSVC
+        if: steps.existing.outputs.should_build == 'true'
         uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
           arch: x64
 
 
-      # ------------------------------------------------------------
-      # Clone the exact Aseprite release
-      # ------------------------------------------------------------
+      # --------------------------------------------------
+      # Clone exact Aseprite release
+      # --------------------------------------------------
 
       - name: Clone Aseprite
+        if: steps.existing.outputs.should_build == 'true'
         shell: bash
         run: |
           set -e
 
-          echo "Cloning Aseprite ${{ needs.check-version.outputs.latest_tag }}..."
+          tag="${{ steps.version.outputs.latest_tag }}"
+
+          echo "Cloning Aseprite $tag..."
 
           git clone \
-            --branch "${{ needs.check-version.outputs.latest_tag }}" \
             --depth 1 \
+            --branch "$tag" \
             --recurse-submodules \
             https://github.com/aseprite/aseprite.git \
             aseprite
 
           cd aseprite
 
+          echo ""
           echo "Aseprite version:"
           git describe --tags --always
 
-          echo "Aseprite source:"
-          ls -la
+          echo ""
+          echo "Checking required files..."
+
+          test -f build.sh
+          test -f EULA.txt
+          test -f .gitmodules
+          test -f laf/misc/skia-url.sh
+          test -f laf/misc/skia-tag.txt
+
+          echo "All required files found."
 
 
-      # ------------------------------------------------------------
+      # --------------------------------------------------
       # Build Aseprite
       #
-      # The official build.sh:
-      # - checks dependencies
-      # - initializes submodules
-      # - determines the required Skia version
-      # - downloads prebuilt Skia
+      # Official Aseprite build system:
+      # - checks CMake
+      # - checks Ninja
+      # - checks MSVC
+      # - checks submodules
+      # - determines required Skia
+      # - downloads Skia
       # - configures CMake
       # - builds with Ninja
-      # ------------------------------------------------------------
+      # --------------------------------------------------
 
       - name: Build Aseprite
+        if: steps.existing.outputs.should_build == 'true'
         working-directory: aseprite
         shell: bash
         run: |
@@ -154,31 +195,36 @@ jobs:
           ./build.sh --auto --norun
 
 
-      # ------------------------------------------------------------
-      # Verify build
-      # ------------------------------------------------------------
+      # --------------------------------------------------
+      # Verify executable
+      # --------------------------------------------------
 
-      - name: Verify Aseprite build
+      - name: Verify build
+        if: steps.existing.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $exe = "aseprite/build/bin/aseprite.exe"
 
           if (-not (Test-Path $exe)) {
-            Write-Error "aseprite.exe was not found."
+            Write-Error "Aseprite executable was not found."
             exit 1
           }
 
-          Write-Host "Aseprite build successful."
-          Write-Host "Executable: $exe"
+          Write-Host ""
+          Write-Host "========================================"
+          Write-Host " Aseprite build successful!"
+          Write-Host "========================================"
+          Write-Host ""
 
           Get-Item $exe
 
 
-      # ------------------------------------------------------------
+      # --------------------------------------------------
       # Create portable package
-      # ------------------------------------------------------------
+      # --------------------------------------------------
 
-      - name: Create portable package
+      - name: Create portable ZIP
+        if: steps.existing.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $bin = "aseprite/build/bin"
@@ -187,7 +233,8 @@ jobs:
             -Path "$bin/aseprite.ini" `
             -Value "# This file is here so Aseprite behaves as a portable program"
 
-          $zip = "Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip"
+          $tag = "${{ steps.version.outputs.latest_tag }}"
+          $zip = "Aseprite-$tag-Windows.zip"
 
           Compress-Archive `
             -Path "$bin/*" `
@@ -195,21 +242,22 @@ jobs:
             -Force
 
           Write-Host ""
-          Write-Host "Portable package created:"
+          Write-Host "Created:"
           Write-Host $zip
 
           Get-Item $zip
 
 
-      # ------------------------------------------------------------
-      # Create GitHub Release in THIS repository
-      # ------------------------------------------------------------
+      # --------------------------------------------------
+      # Create GitHub Release
+      # --------------------------------------------------
 
-      - name: Create GitHub release
+      - name: Create GitHub Release
+        if: steps.existing.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.check-version.outputs.latest_tag }}
-          name: Aseprite ${{ needs.check-version.outputs.latest_tag }}
-          files: Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip
+          tag_name: ${{ steps.version.outputs.latest_tag }}
+          name: Aseprite ${{ steps.version.outputs.latest_tag }}
+          files: Aseprite-${{ steps.version.outputs.latest_tag }}-Windows.zip
           generate_release_notes: true
           draft: false
