@@ -86,7 +86,10 @@ jobs:
       # ------------------------------------------------------------
 
       - name: Install Ninja
-        uses: aseprite/get-ninja@main
+        shell: pwsh
+        run: |
+         choco install ninja --yes
+         ninja --version
 
 
       # ------------------------------------------------------------
