@@ -8,9 +8,6 @@ on:
 permissions:
   contents: write
 
-env:
-  BUILD_TYPE: Release
-
 jobs:
   check-version:
     name: Check latest Aseprite release
@@ -18,55 +15,48 @@ jobs:
 
     outputs:
       latest_tag: ${{ steps.version.outputs.latest_tag }}
-      download_url: ${{ steps.version.outputs.download_url }}
       should_build: ${{ steps.version.outputs.should_build }}
 
     steps:
       - name: Check latest Aseprite release
         id: version
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
 
-          data=$(curl -fsSL https://api.github.com/repos/aseprite/aseprite/releases/latest)
+          echo "Checking latest Aseprite release..."
+
+          data=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/aseprite/aseprite/releases/latest)
 
           latest_tag=$(echo "$data" | jq -r '.tag_name')
 
-          download_url=$(echo "$data" | jq -r '
-            .assets[]
-            | select(.name | endswith("-Source.zip"))
-            | .browser_download_url
-          ' | head -n 1)
-
-          if [ -z "$download_url" ] || [ "$download_url" = "null" ]; then
-            echo "Could not find Aseprite source ZIP."
+          if [ -z "$latest_tag" ] || [ "$latest_tag" = "null" ]; then
+            echo "Could not determine latest Aseprite release."
             exit 1
           fi
 
-          echo "Latest Aseprite version: $latest_tag"
-          echo "Source URL: $download_url"
+          echo "Latest Aseprite release: $latest_tag"
 
-          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
-          echo "download_url=$download_url" >> "$GITHUB_OUTPUT"
+          existing_release=$(curl -s \
+            -o /dev/null \
+            -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${latest_tag}")
 
-          if git ls-remote --tags \
-              "https://github.com/${{ github.repository }}.git" |
-              grep -q "refs/tags/$latest_tag$"; then
-
-            echo "Version $latest_tag has already been built."
+          if [ "$existing_release" = "200" ]; then
+            echo "Release $latest_tag already exists in this repository."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
-
           else
-
-            echo "New version detected: $latest_tag"
+            echo "Release $latest_tag does not exist yet."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-
           fi
 
-      - name: Show build decision
-        run: |
-          echo "Latest version: ${{ steps.version.outputs.latest_tag }}"
-          echo "Build required: ${{ steps.version.outputs.should_build }}"
+          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
 
 
   build-aseprite:
@@ -77,9 +67,13 @@ jobs:
 
     runs-on: windows-latest
 
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
+
+      # ------------------------------------------------------------
+      # Install Ninja
+      # ------------------------------------------------------------
 
       - name: Install Ninja
         shell: pwsh
@@ -88,131 +82,134 @@ jobs:
           ninja --version
 
 
+      # ------------------------------------------------------------
+      # Install unzip
+      # Aseprite build.sh uses unzip when downloading Skia.
+      # ------------------------------------------------------------
+
+      - name: Install unzip
+        shell: pwsh
+        run: |
+          choco install unzip --yes
+          unzip -v
+
+
+      # ------------------------------------------------------------
+      # Setup Visual Studio / MSVC
+      # ------------------------------------------------------------
+
       - name: Setup MSVC
         uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
           arch: x64
 
 
-      - name: Download Aseprite source
-        shell: pwsh
-        run: |
-          $url = "${{ needs.check-version.outputs.download_url }}"
+      # ------------------------------------------------------------
+      # Clone the exact Aseprite release
+      # ------------------------------------------------------------
 
-          Write-Host "Downloading:"
-          Write-Host $url
-
-          Invoke-WebRequest `
-            -Uri $url `
-            -OutFile "Aseprite-source.zip"
-
-          Write-Host "ZIP contents:"
-          tar -tf "Aseprite-source.zip"
-
-          New-Item `
-            -ItemType Directory `
-            -Force `
-            -Path "aseprite" | Out-Null
-
-          tar `
-            -xf "Aseprite-source.zip" `
-            -C "aseprite" `
-            --strip-components=1
-
-          Write-Host "Aseprite source:"
-          Get-ChildItem "aseprite"
-
-          if (-not (Test-Path "aseprite/CMakeLists.txt")) {
-            Write-Error "Aseprite source was not extracted correctly."
-            exit 1
-          }
-
-
-      - name: Get Skia URL
-        id: skia
+      - name: Clone Aseprite
         shell: bash
-        working-directory: aseprite
         run: |
           set -e
 
-          skia_url=$(bash laf/misc/skia-url.sh Release | xargs)
+          echo "Cloning Aseprite ${{ needs.check-version.outputs.latest_tag }}..."
 
-          echo "Skia URL:"
-          echo "$skia_url"
+          git clone \
+            --branch "${{ needs.check-version.outputs.latest_tag }}" \
+            --depth 1 \
+            --recurse-submodules \
+            https://github.com/aseprite/aseprite.git \
+            aseprite
 
-          echo "url=$skia_url" >> "$GITHUB_OUTPUT"
+          cd aseprite
 
+          echo "Aseprite version:"
+          git describe --tags --always
 
-      - name: Download Skia
-        shell: pwsh
-        working-directory: aseprite
-        run: |
-          $url = "${{ steps.skia.outputs.url }}"
-
-          Write-Host "Downloading Skia:"
-          Write-Host $url
-
-          New-Item `
-            -ItemType Directory `
-            -Force `
-            -Path "skia" | Out-Null
-
-          Invoke-WebRequest `
-            -Uri $url `
-            -OutFile "skia.zip"
-
-          Expand-Archive `
-            -Path "skia.zip" `
-            -DestinationPath "skia" `
-            -Force
-
-          Write-Host "Skia installed:"
-          Get-ChildItem "skia"
+          echo "Aseprite source:"
+          ls -la
 
 
-      - name: Configure CMake
-        working-directory: aseprite
-        shell: cmd
-        run: |
-          cmake -S . -B build -G Ninja ^
-            -DCMAKE_BUILD_TYPE=%BUILD_TYPE% ^
-            -DLAF_BACKEND=skia ^
-            -DSKIA_DIR=%GITHUB_WORKSPACE%\aseprite\skia ^
-            -DSKIA_LIBRARY_DIR=%GITHUB_WORKSPACE%\aseprite\skia\out\Release-x64
-
+      # ------------------------------------------------------------
+      # Build Aseprite
+      #
+      # The official build.sh:
+      # - checks dependencies
+      # - initializes submodules
+      # - determines the required Skia version
+      # - downloads prebuilt Skia
+      # - configures CMake
+      # - builds with Ninja
+      # ------------------------------------------------------------
 
       - name: Build Aseprite
         working-directory: aseprite
-        shell: cmd
+        shell: bash
         run: |
-          cmake --build build --target aseprite --parallel
+          set -e
+
+          echo "Starting Aseprite build..."
+
+          ./build.sh --auto --norun
 
 
-      - name: Create portable package
-        working-directory: aseprite/build/bin
+      # ------------------------------------------------------------
+      # Verify build
+      # ------------------------------------------------------------
+
+      - name: Verify Aseprite build
         shell: pwsh
         run: |
+          $exe = "aseprite/build/bin/aseprite.exe"
+
+          if (-not (Test-Path $exe)) {
+            Write-Error "aseprite.exe was not found."
+            exit 1
+          }
+
+          Write-Host "Aseprite build successful."
+          Write-Host "Executable: $exe"
+
+          Get-Item $exe
+
+
+      # ------------------------------------------------------------
+      # Create portable package
+      # ------------------------------------------------------------
+
+      - name: Create portable package
+        shell: pwsh
+        run: |
+          $bin = "aseprite/build/bin"
+
           Set-Content `
-            -Path "aseprite.ini" `
+            -Path "$bin/aseprite.ini" `
             -Value "# This file is here so Aseprite behaves as a portable program"
 
           $zip = "Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip"
 
           Compress-Archive `
-            -Path * `
-            -DestinationPath "../../../$zip" `
+            -Path "$bin/*" `
+            -DestinationPath $zip `
             -Force
 
-          Write-Host "Created:"
-          Write-Host "../../../$zip"
+          Write-Host ""
+          Write-Host "Portable package created:"
+          Write-Host $zip
 
+          Get-Item $zip
+
+
+      # ------------------------------------------------------------
+      # Create GitHub Release in THIS repository
+      # ------------------------------------------------------------
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check-version.outputs.latest_tag }}
           name: Aseprite ${{ needs.check-version.outputs.latest_tag }}
-          files: |
-            Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip
+          files: Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip
           generate_release_notes: true
           draft: false
