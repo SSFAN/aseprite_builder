@@ -107,34 +107,37 @@ jobs:
       # ------------------------------------------------------------
 
       - name: Download Aseprite source
-        shell: pwsh
-        run: |
-          $url = "${{ needs.check-version.outputs.download_url }}"
+       shell: pwsh
+       run: |
+         $url = "${{ needs.check-version.outputs.download_url }}"
 
-          Write-Host "Downloading:"
-          Write-Host $url
+        Write-Host "Downloading:"
+        Write-Host $url
 
-          Invoke-WebRequest `
-            -Uri $url `
-            -OutFile "Aseprite-source.zip"
+        Invoke-WebRequest `
+          -Uri $url `
+          -OutFile "Aseprite-source.zip"
 
-          Expand-Archive `
-            -Path "Aseprite-source.zip" `
-            -DestinationPath "." `
-            -Force
+        Write-Host "ZIP contents:"
+        tar -tf "Aseprite-source.zip"
 
-          $source = Get-ChildItem -Directory |
-            Where-Object { $_.Name -like "Aseprite-*" } |
-            Select-Object -First 1
+        New-Item `
+          -ItemType Directory `
+      -Force `
+      -Path "aseprite" | Out-Null
 
-          if (-not $source) {
-            Write-Error "Aseprite source directory was not found."
-            exit 1
-          }
+    tar `
+      -xf "Aseprite-source.zip" `
+      -C "aseprite" `
+      --strip-components=1
 
-          Rename-Item `
-            -Path $source.FullName `
-            -NewName "aseprite"
+    Write-Host "Aseprite source:"
+    Get-ChildItem "aseprite"
+
+    if (-not (Test-Path "aseprite/CMakeLists.txt")) {
+      Write-Error "Aseprite source was not extracted correctly."
+      exit 1
+    }
 
           Write-Host "Aseprite source directory:"
           Get-ChildItem "aseprite"
