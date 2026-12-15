@@ -3,134 +3,253 @@ name: Build and deploy Aseprite
 on:
   schedule:
     - cron: '0 0 * * *'
-  push:
-    branches:
-      - master
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 env:
   BUILD_TYPE: Release
-  
+
 jobs:
   check-version:
     name: Check latest Aseprite release
     runs-on: ubuntu-latest
+
     outputs:
-      download_url: ${{ steps.version_info.outputs.download_url }}
-      latest_tag: ${{ steps.version_info.outputs.latest_tag }}
-      should_build: ${{ steps.should_build.outputs.should_build }}
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
+      latest_tag: ${{ steps.version.outputs.latest_tag }}
+      download_url: ${{ steps.version.outputs.download_url }}
+      should_build: ${{ steps.version.outputs.should_build }}
+
     steps:
-    - name: Get latest version info
-      id: version_info
-      run: |
-        data=$(curl -sL https://api.github.com/repos/aseprite/aseprite/releases/latest)
-        LATEST_TAG=$(echo "${data}" | jq -r '.tag_name')
-        DOWNLOAD_URL=$(echo "${data}" | jq -r '.assets[].browser_download_url')
-        VERSION_INFO=$(echo "${data}" | jq -r '.body')
-        
-        echo "${LATEST_TAG}" > ${LATEST_TAG}.txt
-        echo "::set-output name=latest_tag::${LATEST_TAG}"
-        echo "::set-output name=download_url::${DOWNLOAD_URL}"
-        echo "::set-output name=version_info::${VERSION_INFO}"
-    - name: Load version from cache
-      id: version_check
-      uses: actions/cache@v4
-      with:
-        path: ${{ steps.version_info.outputs.latest_tag }}.txt
-        key: cached_version
-    - name: Should we start new build?
-      id: should_build
-      if: steps.version_check.outputs.cache-hit != 'true'
-      run: echo "::set-output name=should_build::true"
-    - name: Create Release
-      id: create_release
-      if: steps.should_build.outputs.should_build
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ steps.version_info.outputs.latest_tag }}
-        release_name: Release Aseprite ${{ steps.version_info.outputs.latest_tag }}
-        body: |
-          ${{ steps.version_info.outputs.version_info }}
-        draft: true
-        prerelease: false
-  
+      - name: Check latest Aseprite release
+        id: version
+        shell: bash
+        run: |
+          set -e
+
+          data=$(curl -fsSL https://api.github.com/repos/aseprite/aseprite/releases/latest)
+
+          latest_tag=$(echo "$data" | jq -r '.tag_name')
+
+          download_url=$(echo "$data" | jq -r '
+            .assets[]
+            | select(.name | endswith("-Source.zip"))
+            | .browser_download_url
+          ' | head -n 1)
+
+          if [ -z "$download_url" ] || [ "$download_url" = "null" ]; then
+            echo "Could not find Aseprite source ZIP."
+            exit 1
+          fi
+
+          echo "Latest Aseprite version: $latest_tag"
+          echo "Source URL: $download_url"
+
+          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
+          echo "download_url=$download_url" >> "$GITHUB_OUTPUT"
+
+          if git ls-remote --tags \
+              "https://github.com/${{ github.repository }}.git" |
+              grep -q "refs/tags/$latest_tag$"; then
+
+            echo "Version $latest_tag has already been built."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+
+          else
+
+            echo "New version detected: $latest_tag"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+          fi
+
+      - name: Show build decision
+        run: |
+          echo "Latest version: ${{ steps.version.outputs.latest_tag }}"
+          echo "Build required: ${{ steps.version.outputs.should_build }}"
+
+
   build-aseprite:
     name: Build Aseprite
     needs: check-version
-    if: ${{ needs.check-version.outputs.should_build }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-       matrix:
-         os: [windows-latest]
-       fail-fast: false    
+
+    if: needs.check-version.outputs.should_build == 'true'
+
+    runs-on: windows-latest
+
+    timeout-minutes: 60
+
     steps:
-      - name: (Windows) Install dependencies
-        if: matrix.os == 'windows-latest'
-        run: choco install ninja --yes
-      - name: (Ubuntu) Install dependencies
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt install -y cmake ninja-build libxcursor-dev libxi-dev libgl1-mesa-dev
-      - name: (macOS) Install dependencies
-        if: matrix.os == 'macOS-latest'
-        run: brew install ninja p7zip
-      - name: Get Skia from cache
-        id: skia-cache
-        uses: actions/cache@v4
+
+      # ------------------------------------------------------------
+      # Ninja
+      # ------------------------------------------------------------
+
+      - name: Install Ninja
+        uses: aseprite/get-ninja@main
+
+
+      # ------------------------------------------------------------
+      # Visual Studio
+      # ------------------------------------------------------------
+
+      - name: Setup MSVC
+        uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
-          path: skia
-          key: skia-${{ matrix.os }}-cache
-      - name: Download Skia if not in cache
-        if: steps.skia-cache.outputs.cache-hit != 'true'
+          arch: x64
+
+
+      # ------------------------------------------------------------
+      # Download Aseprite source
+      # ------------------------------------------------------------
+
+      - name: Download Aseprite source
+        shell: pwsh
         run: |
-          curl -o Skia-${{ runner.os }}-Release-X64.zip -L https://github.com/aseprite/skia/releases/download/m81-b607b32047/Skia-${{ runner.os }}-Release-X64.zip
-          unzip Skia-${{ runner.os }}-Release-X64.zip -d skia
-      - name: Download Aseprite release
-        run: |
-          curl -o Aseprite-source.zip -L ${{ needs.check-version.outputs.download_url }}
-          unzip Aseprite-source.zip -d aseprite
-          mkdir -p aseprite/build
-      - name: (Windows) Set architecture for the produced binary
-        if: matrix.os == 'windows-latest'
-        shell: cmd
-        run: call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64
-      - name: (Windows) Setting Visual Studio build environment variables and paths
-        if: matrix.os == 'windows-latest'
-        uses: seanmiddleditch/gha-setup-vsdevenv@v1
-      - name: (Windows) Run CMake
-        if: matrix.os == 'windows-latest'
-        working-directory: aseprite/build
-        shell: cmd
-        run: cmake -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_IGNORE_PATH='C:/ProgramData/chocolatey/bin/;C:/Strawberry/c/bin/' -DLAF_BACKEND=skia -DSKIA_DIR=../../skia -DSKIA_LIBRARY_DIR=../../skia/out/Release-x64 -G Ninja ..
-      - name: (Ubuntu) Run CMake
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: aseprite/build
-        run: cmake -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DLAF_BACKEND=skia -DSKIA_DIR=../../skia -DSKIA_LIBRARY_DIR=../../skia/out/Release-x64 -G Ninja ..
-      - name: (macOS) Run CMake
-        if: matrix.os == 'macOS-latest'
-        working-directory: aseprite/build
-        run: cmake -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=10.9 -DCMAKE_OSX_SYSROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX10.15.sdk -DLAF_BACKEND=skia -DSKIA_DIR=../../skia -DSKIA_LIBRARY_DIR=../../skia/out/Release-x64 -G Ninja ..
-      - name: Run Ninja
-        working-directory: aseprite/build
-        run: ninja aseprite
-      - name: Clean up build
-        working-directory: aseprite/build/bin
+          $url = "${{ needs.check-version.outputs.download_url }}"
+
+          Write-Host "Downloading:"
+          Write-Host $url
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile "Aseprite-source.zip"
+
+          Expand-Archive `
+            -Path "Aseprite-source.zip" `
+            -DestinationPath "." `
+            -Force
+
+          $source = Get-ChildItem -Directory |
+            Where-Object { $_.Name -like "Aseprite-*" } |
+            Select-Object -First 1
+
+          if (-not $source) {
+            Write-Error "Aseprite source directory was not found."
+            exit 1
+          }
+
+          Rename-Item `
+            -Path $source.FullName `
+            -NewName "aseprite"
+
+          Write-Host "Aseprite source directory:"
+          Get-ChildItem "aseprite"
+
+
+      # ------------------------------------------------------------
+      # Get the Skia URL required by this Aseprite version
+      # ------------------------------------------------------------
+
+      - name: Get Skia URL
+        id: skia
         shell: bash
-        run: rm -f gen modp_b64_gen gen.exe gen.exe.manifest modp_b64_gen.exe modp_b64_gen.exe.manifest
-      - name: (Windows) Make portable zip
+        working-directory: aseprite
+        run: |
+          set -e
+
+          skia_url=$(source laf/misc/skia-url.sh Release | xargs)
+
+          echo "Skia URL:"
+          echo "$skia_url"
+
+          echo "url=$skia_url" >> "$GITHUB_OUTPUT"
+
+
+      # ------------------------------------------------------------
+      # Download Skia
+      # ------------------------------------------------------------
+
+      - name: Download Skia
+        shell: pwsh
+        working-directory: aseprite
+        run: |
+          $url = "${{ steps.skia.outputs.url }}"
+
+          Write-Host "Downloading Skia:"
+          Write-Host $url
+
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path "skia" | Out-Null
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile "skia.zip"
+
+          Expand-Archive `
+            -Path "skia.zip" `
+            -DestinationPath "skia" `
+            -Force
+
+          Write-Host "Skia installed:"
+          Get-ChildItem "skia"
+
+
+      # ------------------------------------------------------------
+      # Configure CMake
+      # ------------------------------------------------------------
+
+      - name: Configure CMake
+        working-directory: aseprite
+        shell: bash
+        run: |
+          set -e
+
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR="$GITHUB_WORKSPACE/aseprite/skia" \
+            -DSKIA_LIBRARY_DIR="$GITHUB_WORKSPACE/aseprite/skia/out/Release-x64"
+
+
+      # ------------------------------------------------------------
+      # Build
+      # ------------------------------------------------------------
+
+      - name: Build Aseprite
+        working-directory: aseprite
+        shell: bash
+        run: |
+          set -e
+
+          cmake --build build --target aseprite --parallel
+
+
+      # ------------------------------------------------------------
+      # Create portable package
+      # ------------------------------------------------------------
+
+      - name: Create portable package
         working-directory: aseprite/build/bin
-        run: echo '# This file is here so Aseprite behaves as a portable program' > aseprite.ini
-      - name: Create release
-        working-directory: aseprite/build/bin
-        run: 7z -tzip a Aseprite-${{ needs.check-version.outputs.latest_tag }}-${{ runner.os }}.zip *
-      - name: Upload release
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          Set-Content `
+            -Path "aseprite.ini" `
+            -Value "# This file is here so Aseprite behaves as a portable program"
+
+          $zip = "Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip"
+
+          Compress-Archive `
+            -Path * `
+            -DestinationPath "../../../$zip" `
+            -Force
+
+          Write-Host "Created:"
+          Write-Host "../../../$zip"
+
+
+      # ------------------------------------------------------------
+      # Create GitHub release
+      # ------------------------------------------------------------
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
         with:
-          upload_url: ${{ needs.check-version.outputs.upload_url }}
-          asset_path: aseprite/build/bin/Aseprite-${{ needs.check-version.outputs.latest_tag }}-${{ runner.os }}.zip
-          asset_name: Aseprite-${{ needs.check-version.outputs.latest_tag }}-${{ runner.os }}.zip
-          asset_content_type: application/zip
+          tag_name: ${{ needs.check-version.outputs.latest_tag }}
+          name: Aseprite ${{ needs.check-version.outputs.latest_tag }}
+          files: |
+            Aseprite-${{ needs.check-version.outputs.latest_tag }}-Windows.zip
+          generate_release_notes: true
+          draft: false
